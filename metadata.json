@@ -1,0 +1,6 @@
+{
+  "name": "GUIDE-FY — AI Resume Analyzer & Career Guidance",
+  "description": "AI-powered resume evaluation, ATS compatibility analysis, universal career guidance across all educational and professional fields, step-by-step roadmaps, and verified YouTube learning resources.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
