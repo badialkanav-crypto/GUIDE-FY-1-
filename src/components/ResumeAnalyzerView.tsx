@@ -11,7 +11,7 @@ import {
 } from 'lucide-react';
 import { useRef, useState, type DragEvent } from 'react';
 import type { ResumeAnalysisResult } from '../types/guidefy';
-import { apiAnalyzeResume } from '../utils/api';
+import { apiAnalyzeResume, type BufferedUploadFile } from '../utils/api';
 import {
   buildResumeMarkdownReport,
   formatShortDate,
@@ -65,6 +65,29 @@ ACHIEVEMENTS
 const ACCEPTED_MIME_STRING =
   '.pdf,.doc,.docx,.jpg,.jpeg,.png,.txt,application/pdf,application/msword,application/vnd.openxmlformats-officedocument.wordprocessingml.document,image/jpeg,image/png,text/plain';
 
+function readFileAsBase64(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = typeof reader.result === 'string' ? reader.result : '';
+      const base64 = result.includes(',') ? result.split(',')[1] || '' : result;
+      if (!base64) {
+        reject(new Error('Could not read file contents. Please re-select the file.'));
+        return;
+      }
+      resolve(base64);
+    };
+    reader.onerror = () => {
+      reject(
+        new Error(
+          'Unable to read this file from your device. If it is open in Word or cloud storage, save a local copy and select it again.'
+        )
+      );
+    };
+    reader.readAsDataURL(file);
+  });
+}
+
 export function ResumeAnalyzerView({
   activeReport,
   onAnalysisComplete,
@@ -72,7 +95,8 @@ export function ResumeAnalyzerView({
   onAskMentor,
 }: ResumeAnalyzerViewProps) {
   const [inputMode, setInputMode] = useState<'upload' | 'paste'>('upload');
-  const [selectedFile, setSelectedFile] = useState<File | null>(null);
+  const [selectedFile, setSelectedFile] = useState<BufferedUploadFile | null>(null);
+  const [isReadingFile, setIsReadingFile] = useState(false);
   const [pastedText, setPastedText] = useState('');
   const [targetRole, setTargetRole] = useState('');
   const [isDragging, setIsDragging] = useState(false);
@@ -81,7 +105,7 @@ export function ResumeAnalyzerView({
   const [activeTab, setActiveTab] = useState<ResultTab>('overview');
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
-  const handleFileSelect = (file: File | null) => {
+  const handleFileSelect = async (file: File | null) => {
     setError(null);
     if (!file) {
       setSelectedFile(null);
@@ -97,14 +121,29 @@ export function ResumeAnalyzerView({
       setError('Unsupported file format. Please select PDF, DOC, DOCX, JPG, JPEG, PNG, or TXT.');
       return;
     }
-    setSelectedFile(file);
+
+    setIsReadingFile(true);
+    try {
+      const base64 = await readFileAsBase64(file);
+      setSelectedFile({
+        name: file.name,
+        size: file.size,
+        mimeType: file.type || 'application/octet-stream',
+        base64,
+      });
+    } catch (readErr) {
+      setSelectedFile(null);
+      setError(readErr instanceof Error ? readErr.message : 'Unable to read the selected file.');
+    } finally {
+      setIsReadingFile(false);
+    }
   };
 
   const handleDrop = (e: DragEvent<HTMLDivElement>) => {
     e.preventDefault();
     setIsDragging(false);
     const file = e.dataTransfer.files?.[0] ?? null;
-    handleFileSelect(file);
+    void handleFileSelect(file);
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -123,7 +162,7 @@ export function ResumeAnalyzerView({
     setIsLoading(true);
     try {
       const result = await apiAnalyzeResume({
-        file: inputMode === 'upload' ? selectedFile : null,
+        bufferedFile: inputMode === 'upload' ? selectedFile : null,
         resumeText: inputMode === 'paste' ? pastedText : undefined,
         targetRole: targetRole.trim() || undefined,
       });
@@ -222,7 +261,10 @@ export function ResumeAnalyzerView({
                 ref={fileInputRef}
                 type="file"
                 accept={ACCEPTED_MIME_STRING}
-                onChange={(e) => handleFileSelect(e.target.files?.[0] ?? null)}
+                onChange={(e) => {
+                  const picked = e.target.files?.[0] ?? null;
+                  void handleFileSelect(picked);
+                }}
                 className="hidden"
                 aria-label="Upload resume file"
               />
@@ -333,10 +375,14 @@ export function ResumeAnalyzerView({
 
             <button
               type="submit"
-              disabled={isLoading}
+              disabled={isLoading || isReadingFile}
               className="px-6 py-2.5 text-sm font-semibold text-white bg-[#6D28D9] hover:bg-[#5B21B6] disabled:bg-[#A8A2C2] rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
-              {isLoading ? 'Analyzing Resume...' : 'Run AI Analysis'}
+              {isReadingFile
+                ? 'Reading File...'
+                : isLoading
+                  ? 'Analyzing Resume...'
+                  : 'Run AI Analysis'}
             </button>
           </div>
 

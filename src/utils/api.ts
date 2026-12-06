@@ -5,18 +5,39 @@ import type {
   VerifiedWebResource,
 } from '../types/guidefy';
 
+export interface BufferedUploadFile {
+  name: string;
+  size: number;
+  mimeType: string;
+  base64: string;
+}
+
 async function fetchJsonSafe<T>(
   url: string,
   init: RequestInit,
-  retryOnHtml = true
+  retriesLeft = 1
 ): Promise<T> {
-  const res = await fetch(url, {
-    ...init,
-    headers: {
-      Accept: 'application/json',
-      ...(init.headers || {}),
-    },
-  });
+  let res: Response;
+  try {
+    res = await fetch(url, {
+      ...init,
+      headers: {
+        Accept: 'application/json',
+        ...(init.headers || {}),
+      },
+    });
+  } catch (networkErr) {
+    if (retriesLeft > 0) {
+      await new Promise((r) => setTimeout(r, 800));
+      return fetchJsonSafe<T>(url, init, retriesLeft - 1);
+    }
+    const detail = networkErr instanceof Error ? networkErr.message : '';
+    throw new Error(
+      detail && detail !== 'Failed to fetch'
+        ? detail
+        : 'Network request could not reach the server. Please check your connection and try again.'
+    );
+  }
 
   const rawText = await res.text();
   const trimmed = rawText.trim();
@@ -26,9 +47,9 @@ async function fetchJsonSafe<T>(
     trimmed.startsWith('<html');
 
   if (looksLikeHtml) {
-    if (retryOnHtml) {
+    if (retriesLeft > 0) {
       await new Promise((r) => setTimeout(r, 800));
-      return fetchJsonSafe<T>(url, init, false);
+      return fetchJsonSafe<T>(url, init, retriesLeft - 1);
     }
     throw new Error(
       'The server returned an HTML page instead of JSON (it may have been restarting or timed out). Please try again.'
@@ -49,7 +70,10 @@ async function fetchJsonSafe<T>(
 
   if (!res.ok) {
     const errMsg =
-      data && typeof data === 'object' && 'error' in data && typeof (data as { error: unknown }).error === 'string'
+      data &&
+      typeof data === 'object' &&
+      'error' in data &&
+      typeof (data as { error: unknown }).error === 'string'
         ? (data as { error: string }).error
         : `Request failed with status ${res.status}`;
     throw new Error(errMsg);
@@ -59,19 +83,20 @@ async function fetchJsonSafe<T>(
 }
 
 export async function apiAnalyzeResume(params: {
-  file?: File | null;
+  bufferedFile?: BufferedUploadFile | null;
   resumeText?: string;
   targetRole?: string;
 }): Promise<ResumeAnalysisResult> {
-  if (params.file) {
-    const formData = new FormData();
-    formData.append('resumeFile', params.file);
-    if (params.targetRole && params.targetRole.trim()) {
-      formData.append('targetRole', params.targetRole.trim());
-    }
+  if (params.bufferedFile) {
     return fetchJsonSafe<ResumeAnalysisResult>('/api/resume/analyze', {
       method: 'POST',
-      body: formData,
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        fileName: params.bufferedFile.name,
+        fileMimeType: params.bufferedFile.mimeType,
+        fileBase64: params.bufferedFile.base64,
+        targetRole: params.targetRole?.trim() || '',
+      }),
     });
   }
 

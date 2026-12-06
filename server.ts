@@ -54,8 +54,16 @@ function sanitizeString(value: unknown, maxLen: number): string {
 }
 
 async function extractTextFromDocx(buffer: Buffer): Promise<string> {
-  const result = await mammoth.extractRawText({ buffer });
-  return (result.value || '').trim();
+  try {
+    const result = await mammoth.extractRawText({ buffer });
+    const text = (result.value || '').trim();
+    if (text.length >= 20) {
+      return text;
+    }
+  } catch {
+    // Some .docx files are actually legacy .doc or RTF renamed to .docx — try fallback
+  }
+  return extractTextFromLegacyDoc(buffer);
 }
 
 async function extractTextFromLegacyDoc(buffer: Buffer): Promise<string> {
@@ -81,7 +89,7 @@ async function extractTextFromLegacyDoc(buffer: Buffer): Promise<string> {
 
   if (fallbackText.length < 25) {
     throw new Error(
-      'Could not extract readable text from this .doc file. Please convert it to .docx or .pdf and try again.'
+      'Could not extract readable text from this Word document. Please ensure it is not password-protected or try saving it as a PDF.'
     );
   }
   return fallbackText;
@@ -90,7 +98,7 @@ async function extractTextFromLegacyDoc(buffer: Buffer): Promise<string> {
 async function startServer() {
   const app = express();
 
-  app.use(express.json({ limit: '1mb' }));
+  app.use(express.json({ limit: '16mb' }));
 
   app.get('/api/health', (_req: Request, res: Response) => {
     res.json({ status: 'ok', service: 'GUIDE-FY API' });
@@ -112,10 +120,39 @@ async function startServer() {
     async (req: Request, res: Response) => {
       try {
         const uploadedFile = req.file;
+        const bodyFileName = sanitizeString(req.body?.fileName, 140);
+        const bodyFileBase64 =
+          typeof req.body?.fileBase64 === 'string' ? req.body.fileBase64.trim() : '';
         const pastedText = sanitizeString(req.body?.resumeText, 40000);
         const targetRole = sanitizeString(req.body?.targetRole, 140);
 
-        if (!uploadedFile && pastedText.length < 40) {
+        let fileBuffer: Buffer | null = null;
+        let safeFileName = '';
+
+        if (uploadedFile) {
+          fileBuffer = uploadedFile.buffer;
+          safeFileName = path.basename(uploadedFile.originalname || 'resume').slice(0, 140);
+        } else if (bodyFileBase64 && bodyFileName) {
+          const ext = path.extname(bodyFileName).toLowerCase();
+          if (!ALLOWED_EXTENSIONS.has(ext)) {
+            res.status(400).json({
+              error:
+                'Unsupported file format. Please upload PDF, DOC, DOCX, JPG, JPEG, PNG, or TXT.',
+            });
+            return;
+          }
+          const cleanedBase64 = bodyFileBase64.includes(',')
+            ? bodyFileBase64.split(',').pop() || ''
+            : bodyFileBase64;
+          fileBuffer = Buffer.from(cleanedBase64, 'base64');
+          if (fileBuffer.length > 10 * 1024 * 1024) {
+            res.status(400).json({ error: 'File size exceeds the 10 MB limit.' });
+            return;
+          }
+          safeFileName = path.basename(bodyFileName).slice(0, 140);
+        }
+
+        if (!fileBuffer && pastedText.length < 40) {
           res.status(400).json({
             error:
               'Please upload a resume file (PDF, DOC, DOCX, JPG, PNG) or paste at least 40 characters of resume content.',
@@ -123,9 +160,8 @@ async function startServer() {
           return;
         }
 
-        if (uploadedFile) {
-          const ext = path.extname(uploadedFile.originalname || '').toLowerCase();
-          const safeFileName = path.basename(uploadedFile.originalname || 'resume').slice(0, 140);
+        if (fileBuffer) {
+          const ext = path.extname(safeFileName).toLowerCase();
 
           if (INLINE_MULTIMODAL_MIME[ext]) {
             const result = await analyzeResumeWithGemini({
@@ -133,7 +169,7 @@ async function startServer() {
               targetRole,
               inlineFile: {
                 mimeType: INLINE_MULTIMODAL_MIME[ext],
-                base64Data: uploadedFile.buffer.toString('base64'),
+                base64Data: fileBuffer.toString('base64'),
               },
             });
             res.json(result);
@@ -142,11 +178,11 @@ async function startServer() {
 
           let extractedText = '';
           if (ext === '.docx') {
-            extractedText = await extractTextFromDocx(uploadedFile.buffer);
+            extractedText = await extractTextFromDocx(fileBuffer);
           } else if (ext === '.doc') {
-            extractedText = await extractTextFromLegacyDoc(uploadedFile.buffer);
+            extractedText = await extractTextFromLegacyDoc(fileBuffer);
           } else if (ext === '.txt') {
-            extractedText = uploadedFile.buffer.toString('utf8').trim();
+            extractedText = fileBuffer.toString('utf8').trim();
           }
 
           if (extractedText.length < 30) {
