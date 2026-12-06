@@ -8,7 +8,8 @@ import type {
   VerifiedWebResource,
 } from '../src/types/guidefy.ts';
 
-const MODEL_NAME = 'gemini-4-hydrogen';
+const PRIMARY_MODEL = 'gemini-4-hydrogen';
+const FALLBACK_MODEL = 'gemini-3.1-flash-lite';
 
 function extractJsonObject(raw: string): Record<string, any> {
   const trimmed = raw.trim();
@@ -68,6 +69,54 @@ async function withRetry<T>(fn: () => Promise<T>, maxRetries = 2): Promise<T> {
   throw lastError;
 }
 
+function isQuotaExhaustedError(error: unknown): boolean {
+  const msg = error instanceof Error ? error.message : String(error);
+  return msg.includes('RESOURCE_EXHAUSTED') || msg.includes('"code":429') || msg.includes('429');
+}
+
+async function generateWithQuotaFallback(
+  ai: GoogleGenAI,
+  params: {
+    contents: any;
+    systemInstruction: string;
+    responseMimeType?: string;
+    responseSchema?: any;
+  }
+) {
+  const baseConfig: Record<string, any> = {
+    systemInstruction: params.systemInstruction,
+  };
+  if (params.responseMimeType) baseConfig.responseMimeType = params.responseMimeType;
+  if (params.responseSchema) baseConfig.responseSchema = params.responseSchema;
+
+  try {
+    return await withRetry(() =>
+      ai.models.generateContent({
+        model: PRIMARY_MODEL,
+        contents: params.contents,
+        config: {
+          ...baseConfig,
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+        },
+      })
+    );
+  } catch (primaryErr) {
+    if (!isQuotaExhaustedError(primaryErr)) {
+      throw primaryErr;
+    }
+    console.warn(
+      `${PRIMARY_MODEL} quota exhausted (429); falling back to ${FALLBACK_MODEL}.`
+    );
+    return await withRetry(() =>
+      ai.models.generateContent({
+        model: FALLBACK_MODEL,
+        contents: params.contents,
+        config: baseConfig,
+      })
+    );
+  }
+}
+
 export function formatGeminiError(error: unknown): { status: number; message: string } {
   const raw = error instanceof Error ? error.message : String(error);
   if (raw.includes('PERMISSION_DENIED') || raw.includes('API_KEY_INVALID') || raw.includes('403')) {
@@ -81,7 +130,7 @@ export function formatGeminiError(error: unknown): { status: number; message: st
     return {
       status: 429,
       message:
-        'The AI service quota has been reached. Please wait a moment or check your billing-enabled API key in Settings > Secrets.',
+        'Your Free Tier daily Gemini API quota has been reached. Upgrading to a billing-enabled API key in Settings > Secrets increases your quota immediately.',
     };
   }
   if (raw.includes('GEMINI_API_KEY is not configured')) {
@@ -306,18 +355,12 @@ CRITICAL RULES:
   }
   parts.push({ text: promptText });
 
-  const response = await withRetry(() =>
-    ai.models.generateContent({
-      model: MODEL_NAME,
-      contents: { parts },
-      config: {
-        systemInstruction,
-        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-        responseMimeType: 'application/json',
-        responseSchema: resumeResponseSchema,
-      },
-    })
-  );
+  const response = await generateWithQuotaFallback(ai, {
+    contents: { parts },
+    systemInstruction,
+    responseMimeType: 'application/json',
+    responseSchema: resumeResponseSchema,
+  });
 
   const parsed = extractJsonObject(response.text ?? '{}');
 
@@ -674,18 +717,12 @@ MANDATORY RULES:
 - Open to exploring careers outside current field: ${input.exploreOutsideField ? 'Yes — include viable pivot options with explicit bridge qualifications required' : 'Focus primarily on current field and closely adjacent interdisciplinary roles'}`;
 
   const [structuredResponse, mediaResults] = await Promise.all([
-    withRetry(() =>
-      ai.models.generateContent({
-        model: MODEL_NAME,
-        contents: userPrompt,
-        config: {
-          systemInstruction,
-          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-          responseMimeType: 'application/json',
-          responseSchema: careerGuidanceSchema,
-        },
-      })
-    ),
+    generateWithQuotaFallback(ai, {
+      contents: userPrompt,
+      systemInstruction,
+      responseMimeType: 'application/json',
+      responseSchema: careerGuidanceSchema,
+    }),
     fetchVerifiedYouTubeAndResources(
       ai,
       input.education,
@@ -800,16 +837,10 @@ RULES:
     parts: [{ text: m.text }],
   }));
 
-  const response = await withRetry(() =>
-    ai.models.generateContent({
-      model: MODEL_NAME,
-      contents,
-      config: {
-        systemInstruction,
-        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-      },
-    })
-  );
+  const response = await generateWithQuotaFallback(ai, {
+    contents,
+    systemInstruction,
+  });
 
   return {
     reply: (
